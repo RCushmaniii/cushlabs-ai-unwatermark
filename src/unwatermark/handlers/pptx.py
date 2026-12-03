@@ -17,6 +17,7 @@ from pptx import Presentation
 
 from unwatermark.config import Config
 from unwatermark.core.multipass import clean_image
+from unwatermark.core.upload_validation import MAX_DOCUMENT_PAGES
 from unwatermark.errors import UserInputError
 from unwatermark.models.analysis import WatermarkAnalysis
 from unwatermark.models.annotation import UserAnnotation
@@ -50,14 +51,12 @@ def process_pptx(
     Returns:
         Path to the output file.
     """
-    MAX_SLIDES = 15
-
     prs = Presentation(str(input_path))
 
     slide_count = len(prs.slides)
-    if slide_count > MAX_SLIDES:
+    if slide_count > MAX_DOCUMENT_PAGES:
         raise UserInputError(
-            f"PPTX has {slide_count} slides (max {MAX_SLIDES}). "
+            f"PPTX has {slide_count} slides (max {MAX_DOCUMENT_PAGES}). "
             f"Split the file or use the CLI for larger presentations."
         )
 
@@ -79,17 +78,28 @@ def process_pptx(
             )
 
         for shape in slide.shapes:
-            if not shape.shape_type or not hasattr(shape, "image"):
-                continue
-
+            # Access .image once inside try. hasattr() is NOT a guard here:
+            # python-pptx raises ValueError("no embedded image") for a linked
+            # picture, and hasattr only swallows AttributeError (issue #30).
             try:
                 image_wrapper = shape.image
-            except Exception:
+            except (AttributeError, ValueError, KeyError):
                 continue
 
             image_bytes = image_wrapper.blob
             content_type = image_wrapper.content_type
-            image = Image.open(io.BytesIO(image_bytes))
+            try:
+                image = Image.open(io.BytesIO(image_bytes))
+                image.load()
+            except Image.DecompressionBombError as e:
+                raise UserInputError(
+                    f"Picture on slide {slide_num} is too large to process."
+                ) from e
+            except Exception as e:
+                # EMF/WMF and other formats Pillow cannot rasterize: leave the
+                # picture untouched rather than failing the whole deck.
+                logger.warning(f"Slide {slide_num}: skipping unreadable picture ({e})")
+                continue
             logger.info(
                 f"Slide {slide_num}: found image {image.width}x{image.height} "
                 f"({content_type})"

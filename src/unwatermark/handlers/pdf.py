@@ -13,6 +13,7 @@ from PIL import Image
 
 from unwatermark.config import Config
 from unwatermark.core.multipass import clean_image
+from unwatermark.core.upload_validation import MAX_DOCUMENT_PAGES
 from unwatermark.errors import UserInputError
 from unwatermark.models.analysis import WatermarkAnalysis
 from unwatermark.models.annotation import UserAnnotation
@@ -46,16 +47,14 @@ def process_pdf(
     Returns:
         Path to the output file.
     """
-    MAX_PAGES = 15
-
     src_doc = fitz.open(str(input_path))
     out_doc = fitz.open()
 
     page_count = len(src_doc)
-    if page_count > MAX_PAGES:
+    if page_count > MAX_DOCUMENT_PAGES:
         src_doc.close()
         raise UserInputError(
-            f"PDF has {page_count} pages (max {MAX_PAGES}). "
+            f"PDF has {page_count} pages (max {MAX_DOCUMENT_PAGES}). "
             f"Split the file or use the CLI for larger documents."
         )
 

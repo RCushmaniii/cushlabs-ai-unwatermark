@@ -1,9 +1,11 @@
 # Unwatermark — agent instructions
 
 ## Project Overview
+
 AI-powered watermark removal tool for images, PDFs, and PPTX files. Layered detection pipeline: EasyOCR (deterministic, local) → Claude Vision AI (fallback for logos) → heuristic. Removal via LaMa neural inpainting with multi-pass support. FastAPI web UI with NDJSON streaming progress.
 
 ## Tech Stack
+
 - Python 3.10+
 - EasyOCR — primary watermark detection (deterministic, local, free)
 - Anthropic SDK — Claude vision analysis (fallback for non-text watermarks)
@@ -16,6 +18,7 @@ AI-powered watermark removal tool for images, PDFs, and PPTX files. Layered dete
 - Optional: replicate SDK, openai SDK
 
 ## Project Structure
+
 ```
 src/unwatermark/
 ├── __init__.py
@@ -29,6 +32,7 @@ src/unwatermark/
 │   ├── multipass.py        # Multi-pass detect-remove loop (up to 3 passes)
 │   ├── remover.py          # Strategy router → technique dispatch
 │   ├── strategies.py       # Strategy selection (always prefers LaMa)
+│   ├── upload_validation.py # Type/pixel/page/zip checks BEFORE any library opens an upload (issue #33)
 │   └── techniques/
 │       ├── base.py         # Abstract RemovalTechnique interface
 │       ├── registry.py     # Strategy → technique mapping
@@ -47,6 +51,7 @@ src/unwatermark/
 ```
 
 ## Detection Architecture (v2 — current)
+
 ```
 Image → OCR (EasyOCR, deterministic, local — optional on deploy)
            ↓ found text watermark? → refine with SAM → use it
@@ -64,18 +69,22 @@ Image → OCR (EasyOCR, deterministic, local — optional on deploy)
 ```
 
 ### SAM pixel-perfect masking
+
 Every detection result is refined with Grounded SAM to produce a pixel-perfect
 binary mask (white=watermark, black=keep). This mask feeds directly into LaMa
 inpainting, so only actual watermark pixels are removed — no collateral damage
 to adjacent content text. Falls back to rectangular mask if SAM fails.
 
 ### Multi-pass removal
+
 Each image gets up to 3 detect-remove cycles. Pass 1 uses full stack (OCR → Florence-2 → SAM → AI → heuristic). Pass 2+ uses OCR + Florence-2/SAM (cheap, deterministic) but skips Claude/GPT-4o Vision. Stops when no more watermarks are found.
 
 ### PPTX baseline reuse
+
 First successful detection on any slide is saved as baseline. If detection fails on a later slide, the baseline is reused (common case: same watermark, same position on every slide).
 
 ## Development Commands
+
 ```powershell
 # Activate venv
 .venv\Scripts\Activate.ps1
@@ -101,6 +110,7 @@ pytest
 ```
 
 ## Key Patterns & Conventions
+
 - Layered detection: OCR (deterministic) → AI (fallback) → heuristic
 - Multi-pass cleaning via `clean_image()` in `core/multipass.py`
 - Technique plugin pattern: all techniques implement `RemovalTechnique.remove(image, region, analysis)`
@@ -113,9 +123,11 @@ pytest
 - EasyOCR reader is lazy-loaded singleton (heavy init, ~2s first call)
 
 ## Environment Variables
+
 See `.env.example`. Required: `ANTHROPIC_API_KEY`. Optional: `OPENAI_API_KEY`, `REPLICATE_API_TOKEN`, backend overrides.
 
 ## Known Issues & Limitations
+
 - OCR can't detect rotated/diagonal watermarks or pure image/logo watermarks (Florence-2/SAM handle these)
 - SAM pixel masks dramatically reduce content damage, but overlapping watermarks still have some artifacts
 - PDF round-trip rasterizes vector content
@@ -125,13 +137,16 @@ See `.env.example`. Required: `ANTHROPIC_API_KEY`. Optional: `OPENAI_API_KEY`, `
 - Replicate models have cold-start latency (10-30s on first call of session)
 
 ## OCR Pattern Matching
+
 `ocr_detector.py` scores detected text against known watermark patterns (NotebookLM, Shutterstock, Getty, DRAFT, etc.). Key rules:
+
 - All generic patterns use word boundaries (`\b`) to avoid matching inside words
 - Max 5-word filter prevents content sentences from matching
 - Pattern match scores +5.0 (dominant signal), non-pattern text needs score ≥ 4.5
 - Bounding box expands 50% leftward to capture icons/logos beside text
 
 ## Scope & Expectations
+
 Optimized for **corner watermarks** (NotebookLM, copyright text, small logos).
 Not designed for: stock photo tiled patterns, large diagonal overlays, or
 watermarks that cover >25% of the image. The UI should set these expectations.
@@ -169,8 +184,13 @@ ssh deploy@178.156.192.117 'docker logs -f unwatermark'
 ### Vitals
 
 Add to HTML pages:
+
 ```html
-<script src="https://vitals.cushlabs.ai/tracker.js" data-site="unwatermark" defer></script>
+<script
+  src="https://vitals.cushlabs.ai/tracker.js"
+  data-site="unwatermark"
+  defer
+></script>
 ```
 
 ### Rate limiting
@@ -178,6 +198,7 @@ Add to HTML pages:
 Per-IP rate limiting is enforced at the **Caddy edge**, not by the slowapi decorators in `web.py`. The slowapi decorators stay in place as defense-in-depth (they bucket all traffic under the Docker bridge IP, so they almost never fire correctly — Caddy is the actual abuse defense).
 
 Current edge limits on `unwatermark.cushlabs.ai`:
+
 - `POST /process` — 10/minute per real client IP
 - `POST /analyze` — 20/minute per real client IP
 

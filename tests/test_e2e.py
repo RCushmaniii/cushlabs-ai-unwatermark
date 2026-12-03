@@ -17,7 +17,11 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import Page, expect
+
+# Needs Playwright and a running server; skip cleanly in CI and plain `pytest`.
+pytest.importorskip("playwright", reason="Playwright not installed (e2e suite)")
+
+from playwright.sync_api import Page, expect  # noqa: E402
 
 BASE_URL = os.environ.get("UNWATERMARK_TEST_URL", "http://localhost:8000")
 
