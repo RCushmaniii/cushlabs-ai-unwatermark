@@ -7,6 +7,8 @@ import io
 import json
 import logging
 import os
+import re
+import secrets
 import sys
 import tempfile
 import threading
@@ -28,8 +30,13 @@ from unwatermark.config import load_config, validate_env
 from unwatermark.core.detector import detect_watermark
 from unwatermark.core.multipass import constrain_image_size
 from unwatermark.core.replicate_helpers import ReplicateRateLimitExhausted
+from unwatermark.core.upload_validation import (
+    IMAGE_SUFFIXES,
+    SUPPORTED_SUFFIXES,
+    validate_upload,
+)
 from unwatermark.errors import UserInputError
-from unwatermark.models.analysis import WatermarkRegion
+from unwatermark.models.analysis import RemovalStrategy, WatermarkRegion
 from unwatermark.models.annotation import UserAnnotation
 from unwatermark.pages import (
     ABOUT_PAGE,
@@ -90,7 +97,7 @@ def _sentry_before_send(event, hint):
     exc_info = hint.get("exc_info") if hint else None
     if exc_info:
         exc = exc_info[1]
-        if isinstance(exc, ReplicateRateLimitExhausted):
+        if isinstance(exc, (ReplicateRateLimitExhausted, UserInputError)):
             return None
         msg = str(exc).lower()
         if "throttled" in msg and ("429" in msg or "rate limit" in msg):
@@ -175,6 +182,49 @@ FAVICON_SVG = (
 # Download token store — persists to disk so tokens survive server reloads
 _DOWNLOAD_DIR = Path(tempfile.gettempdir()) / "unwatermark_downloads"
 _DOWNLOAD_DIR.mkdir(exist_ok=True)
+_DOWNLOAD_DIR_RESOLVED = _DOWNLOAD_DIR.resolve()
+
+# Download tokens are 128 random bits as 32 lowercase hex chars (_new_token).
+# The token becomes part of a filesystem path, so it is matched against this
+# exact shape BEFORE any path is built (GitHub issue #33: a scanner sent
+# `..%2f..%2fetc%2fpasswd`, NUL bytes and extension-swapped tokens).
+_TOKEN_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def _new_token() -> str:
+    return secrets.token_hex(16)
+
+
+def _token_meta_path(token: str) -> Path | None:
+    """Return the metadata file for a well-formed token, or None.
+
+    None means "treat as not found": the token is malformed or would resolve
+    outside the download directory. Existence is not checked here.
+    """
+    if not _TOKEN_RE.fullmatch(token):
+        return None
+    path = (_DOWNLOAD_DIR / f"{token}.json").resolve()
+    if path.parent != _DOWNLOAD_DIR_RESOLVED:
+        return None
+    return path
+
+
+def _load_token_meta(token: str) -> dict | None:
+    """Read a token's metadata, or None if malformed, missing or unreadable."""
+    meta_file = _token_meta_path(token)
+    if meta_file is None:
+        logger.info("Rejected malformed download token (len=%d)", len(token))
+        return None
+    try:
+        meta = json.loads(meta_file.read_text())
+    except FileNotFoundError:
+        # Expired (swept) or never issued. Normal; not a server fault.
+        logger.info("Download token not found: %s", token)
+        return None
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Unreadable metadata for download token %s", token)
+        return None
+    return meta if isinstance(meta, dict) else None
 
 # Serialize heavy processing — only one /process request at a time.
 # On Render free tier (512MB), two concurrent uploads = instant OOM.
@@ -381,7 +431,13 @@ async def analyze_file(
             status_code=400,
         )
     suffix = Path(file.filename).suffix.lower() if file.filename else ""
-    is_image = suffix in {".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".webp"}
+    is_image = suffix in IMAGE_SUFFIXES
+
+    try:
+        await asyncio.to_thread(validate_upload, content, suffix)
+    except UserInputError as e:
+        logger.warning("Rejected /analyze upload: %s", e)
+        return JSONResponse({"error": str(e)}, status_code=400)
 
     # Combine description + location into a single annotation string
     combined_desc = _combine_description(description, location)
@@ -491,12 +547,23 @@ async def process_file(
       {"type": "complete", "download_token": "abc123"}
       {"type": "error", "message": "..."}
     """
-    suffix = Path(file.filename).suffix.lower()
-    handler = _get_handler(suffix)
+    suffix = Path(file.filename).suffix.lower() if file.filename else ""
+    handler = _get_handler(suffix) if suffix in SUPPORTED_SUFFIXES else None
     if handler is None:
         return JSONResponse(
-            {"error": f"Unsupported file type: {suffix}"},
+            {"error": f"Unsupported file type: {suffix or '(none)'}"},
             status_code=400,
+        )
+
+    # The UI never sends a strategy; only API callers do. Validate it here so an
+    # unknown value is a 422, not a ValueError deep in the pipeline.
+    if strategy and strategy not in {s.value for s in RemovalStrategy}:
+        return JSONResponse(
+            {
+                "error": f"Unknown strategy: {strategy!r}. "
+                f"Use one of: {', '.join(s.value for s in RemovalStrategy)}."
+            },
+            status_code=422,
         )
 
     # Stream upload to disk in chunks instead of buffering entire file in RAM
@@ -513,6 +580,20 @@ async def process_file(
             tmp_in.write(chunk)
         tmp_in.flush()
         input_path = Path(tmp_in.name)
+
+    # Check type, pixel count, page count etc. before any library processes it.
+    # A rejected file is a clean 400 with a message the UI shows, never a 500.
+    rejection: str | None = None
+    try:
+        await asyncio.to_thread(validate_upload, input_path, suffix)
+    except UserInputError as e:
+        rejection = str(e)
+    if rejection is not None:
+        # Unlinked outside the except block so no exception traceback is still
+        # pinning a library's open handle on the file.
+        input_path.unlink(missing_ok=True)
+        logger.warning("Rejected /process upload: %s", rejection)
+        return JSONResponse({"error": rejection}, status_code=400)
 
     combined_desc = _combine_description(description, location)
     annotation = _build_annotation(
@@ -597,7 +678,7 @@ async def process_file(
             if error_holder:
                 yield json.dumps({"type": "error", "message": error_holder[0]}) + "\n"
             else:
-                token = str(uuid.uuid4())[:8]
+                token = _new_token()
                 # Persist token mapping to disk so it survives server reloads
                 meta = {"path": str(output_path), "name": f"clean_{original_filename}"}
                 # Include preview info for document comparison UI
@@ -619,19 +700,22 @@ async def process_file(
 @app.get("/download/{token}")
 async def download_file(token: str):
     """Download a processed file by token."""
-    meta_file = _DOWNLOAD_DIR / f"{token}.json"
-    if not meta_file.exists():
-        logger.error(f"Token {token} not found — meta file missing at {meta_file}")
-        return JSONResponse({"error": "Download expired or not found."}, status_code=404)
+    not_found = JSONResponse({"error": "Download expired or not found."}, status_code=404)
+    meta = _load_token_meta(token)
+    if meta is None or not meta.get("path"):
+        return not_found
 
-    meta = json.loads(meta_file.read_text())
     path = Path(meta["path"])
     name = meta.get("name", "clean_file")
 
-    if not path.exists():
-        logger.error(f"Output file does not exist: {path}")
-        meta_file.unlink(missing_ok=True)
-        return JSONResponse({"error": "Download expired or not found."}, status_code=404)
+    if not path.is_file():
+        # Metadata outlived its output (e.g. container restart wiped /tmp
+        # partially). Not a code fault; drop the stale token.
+        logger.warning("Output file missing for token %s: %s", token, path)
+        meta_file = _token_meta_path(token)
+        if meta_file is not None:
+            meta_file.unlink(missing_ok=True)
+        return not_found
 
     logger.info(f"Serving download: {path} ({path.stat().st_size} bytes) as {name}")
     return FileResponse(
@@ -645,17 +729,18 @@ async def preview_page(token: str, side: str, page: int):
     if side not in ("before", "after"):
         return JSONResponse({"error": "Invalid side, use 'before' or 'after'."}, status_code=400)
 
-    meta_file = _DOWNLOAD_DIR / f"{token}.json"
-    if not meta_file.exists():
+    meta = _load_token_meta(token)
+    if meta is None:
         return JSONResponse({"error": "Preview expired or not found."}, status_code=404)
 
-    meta = json.loads(meta_file.read_text())
     preview_dir = meta.get("preview_dir")
     if not preview_dir:
         return JSONResponse({"error": "No previews available."}, status_code=404)
 
+    if page < 0:
+        return JSONResponse({"error": f"Page {page} not found."}, status_code=404)
     image_path = Path(preview_dir) / f"{side}_{page}.jpg"
-    if not image_path.exists():
+    if not image_path.is_file():
         return JSONResponse({"error": f"Page {page} not found."}, status_code=404)
 
     return FileResponse(path=str(image_path), media_type="image/jpeg")
@@ -714,11 +799,9 @@ def _extract_preview(content: bytes, suffix: str) -> Image.Image | None:
             # Find the first image in the first slide
             slide = prs.slides[0]
             for shape in slide.shapes:
-                if not shape.shape_type or not hasattr(shape, "image"):
-                    continue
+                # Not hasattr(): a linked picture raises ValueError (issue #30).
                 try:
-                    image_part = shape.image
-                    return Image.open(io.BytesIO(image_part.blob))
+                    return Image.open(io.BytesIO(shape.image.blob))
                 except Exception:
                     continue
             return None

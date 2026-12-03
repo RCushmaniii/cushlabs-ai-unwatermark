@@ -25,9 +25,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
+        # The same extras the production image installs (Dockerfile), plus dev.
+        # The old step installed a requirements.txt that does not exist and
+        # swallowed the error, so no test had ever run in CI.
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt 2>/dev/null || true
+          pip install -e ".[deploy,dev]"
+      - name: Test
+        # Includes tests/test_hardening.py: the issue #33 scanner payloads.
+        # tests/test_e2e.py skips itself (needs Playwright + a live server).
+        env:
+          ANTHROPIC_API_KEY: test-key-for-ci
+        run: pytest -q
       - name: Lint
         run: |
           pip install ruff
