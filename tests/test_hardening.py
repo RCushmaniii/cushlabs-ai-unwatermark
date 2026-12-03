@@ -17,7 +17,7 @@ import pytest
 
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-key-for-ci")
 
-import fitz  # noqa: E402
+import pymupdf as fitz  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from PIL import Image  # noqa: E402
 

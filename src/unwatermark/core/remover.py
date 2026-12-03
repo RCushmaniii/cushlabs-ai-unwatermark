@@ -10,7 +10,7 @@ from unwatermark.config import Config
 from unwatermark.core.strategies import select_strategy
 from unwatermark.core.techniques import get_technique
 from unwatermark.core.techniques.lama_inpaint import is_lama_available
-from unwatermark.models.analysis import RemovalStrategy, WatermarkAnalysis
+from unwatermark.models.analysis import WatermarkAnalysis
 
 logger = logging.getLogger(__name__)
 

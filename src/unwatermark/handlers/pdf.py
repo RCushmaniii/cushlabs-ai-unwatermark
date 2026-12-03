@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 from typing import Callable
 
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF; the `fitz` alias is deprecated
 from PIL import Image
 
 from unwatermark.config import Config
@@ -95,7 +95,11 @@ def process_pdf(
                     on_progress(f"Page {pg_num}/{pg_total}: {msg}", scaled)
             return _page_progress
 
-        page_progress = _make_page_progress(page_num, page_count, page_start_pct, page_end_pct) if on_progress else None
+        page_progress = (
+            _make_page_progress(page_num, page_count, page_start_pct, page_end_pct)
+            if on_progress
+            else None
+        )
 
         result = clean_image(
             image, config, annotation, force_strategy,
@@ -111,7 +115,8 @@ def process_pdf(
         if on_progress:
             if result.removed > 0:
                 on_progress(
-                    f"Page {page_num}/{page_count}: removed {result.removed} watermark{'s' if result.removed != 1 else ''}",
+                    f"Page {page_num}/{page_count}: removed {result.removed} "
+                    f"watermark{'s' if result.removed != 1 else ''}",
                     page_end_pct,
                 )
             else:

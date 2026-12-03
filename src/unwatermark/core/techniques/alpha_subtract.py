@@ -176,7 +176,9 @@ class AlphaSubtractTechnique(RemovalTechnique):
     ) -> np.ndarray | None:
         """Build a soft mask of watermark pixels."""
         from scipy.ndimage import (
-            binary_closing, binary_dilation, binary_opening,
+            binary_closing,
+            binary_dilation,
+            binary_opening,
             distance_transform_edt,
         )
 

@@ -123,7 +123,7 @@ def _validate_image(source: Path | bytes) -> None:
 
 
 def _validate_pdf(source: Path | bytes) -> None:
-    import fitz  # PyMuPDF
+    import pymupdf as fitz  # PyMuPDF; the `fitz` alias is deprecated
 
     try:
         if isinstance(source, bytes):

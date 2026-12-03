@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import sentry_sdk
@@ -22,7 +24,6 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from PIL import Image
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from unwatermark.cli import _get_handler
@@ -126,7 +127,24 @@ else:
 # App init
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="Unwatermark", description="AI-powered watermark removal")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Start the output sweeper on startup; stop it on shutdown."""
+    task = asyncio.create_task(_sweep_loop())
+    logger.info(
+        "Output sweeper started (TTL=%ds, interval=%ds)",
+        DOWNLOAD_TTL_SECONDS,
+        SWEEP_INTERVAL_SECONDS,
+    )
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+app = FastAPI(
+    title="Unwatermark", description="AI-powered watermark removal", lifespan=_lifespan
+)
 
 
 # ---------------------------------------------------------------------------
@@ -155,16 +173,58 @@ app.add_middleware(SecurityHeadersMiddleware)
 # Rate limiting
 # ---------------------------------------------------------------------------
 
-limiter = Limiter(key_func=get_remote_address)
+# Caddy is the primary per-IP limiter (see AGENTS.md); this is the second layer
+# and the only place with per-hour caps. Caddy runs on the host and proxies to
+# the container, so every request arrives from the Docker bridge gateway
+# (172.18.0.1). Keying on that peer address made these limits one bucket shared
+# by every user. The real client IP is in X-Forwarded-For.
+#
+# Why trusting X-Forwarded-For is safe here: the app port is bound to
+# 127.0.0.1 on the host, so only a local process can be the peer, and Caddy
+# (no trusted_proxies configured) discards any X-Forwarded-For the client sent
+# and writes the real address. The header is honoured ONLY when the peer is a
+# loopback/private address; a public peer is used as-is. The right-most entry
+# is the one added by the nearest proxy.
+#
+# Storage is in-memory: correct for one container running one uvicorn worker.
+# Counters reset on deploy; Caddy's do not.
+PROCESS_RATE_LIMIT = "10/minute;60/hour"
+ANALYZE_RATE_LIMIT = "20/minute;120/hour"
+
+
+def _client_ip(request: Request) -> str:
+    """Rate-limit key: the real client IP. Never raises."""
+    peer = request.client.host if request.client else ""
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer or "unknown"
+    if peer_ip.is_loopback or peer_ip.is_private:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        candidate = forwarded.split(",")[-1].strip()
+        if candidate:
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                pass
+    return str(peer_ip)
+
+
+limiter = Limiter(key_func=_client_ip)
 app.state.limiter = limiter
 
 
 @app.exception_handler(RateLimitExceeded)
 async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
+    # exc.detail is text like "10 per 1 minute"; Retry-After must be seconds.
+    try:
+        retry_after = int(exc.limit.limit.get_expiry())
+    except Exception:
+        retry_after = 60
     return JSONResponse(
         {"error": "Rate limit exceeded. Please wait and try again."},
         status_code=429,
-        headers={"Retry-After": str(exc.detail)},
+        headers={"Retry-After": str(retry_after)},
     )
 
 # Inline SVG favicon — eye-off icon matching the brand
@@ -227,7 +287,8 @@ def _load_token_meta(token: str) -> dict | None:
     return meta if isinstance(meta, dict) else None
 
 # Serialize heavy processing — only one /process request at a time.
-# On Render free tier (512MB), two concurrent uploads = instant OOM.
+# The Hetzner box is shared with other services and the container has no
+# memory limit, so two large jobs at once could starve its neighbours.
 _processing_semaphore = asyncio.Semaphore(1)
 
 # Max upload size: 100MB (prevents accidental huge uploads from eating RAM)
@@ -286,16 +347,6 @@ async def _sweep_loop() -> None:
         except Exception:
             logger.exception("Sweep loop iteration failed")
         await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
-
-
-@app.on_event("startup")
-async def _start_sweeper() -> None:
-    asyncio.create_task(_sweep_loop())
-    logger.info(
-        "Output sweeper started (TTL=%ds, interval=%ds)",
-        DOWNLOAD_TTL_SECONDS,
-        SWEEP_INTERVAL_SECONDS,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +463,7 @@ async def sitemap_xml():
 # ---------------------------------------------------------------------------
 
 @app.post("/analyze")
-@limiter.limit("20/minute")
+@limiter.limit(ANALYZE_RATE_LIMIT)
 async def analyze_file(
     request: Request,
     file: UploadFile = File(...),
@@ -436,7 +487,7 @@ async def analyze_file(
     try:
         await asyncio.to_thread(validate_upload, content, suffix)
     except UserInputError as e:
-        logger.warning("Rejected /analyze upload: %s", e)
+        logger.warning("Rejected /analyze upload from %s: %s", _client_ip(request), e)
         return JSONResponse({"error": str(e)}, status_code=400)
 
     # Combine description + location into a single annotation string
@@ -528,7 +579,7 @@ async def analyze_file(
 
 
 @app.post("/process")
-@limiter.limit("10/minute")
+@limiter.limit(PROCESS_RATE_LIMIT)
 async def process_file(
     request: Request,
     file: UploadFile = File(...),
@@ -592,7 +643,7 @@ async def process_file(
         # Unlinked outside the except block so no exception traceback is still
         # pinning a library's open handle on the file.
         input_path.unlink(missing_ok=True)
-        logger.warning("Rejected /process upload: %s", rejection)
+        logger.warning("Rejected /process upload from %s: %s", _client_ip(request), rejection)
         return JSONResponse({"error": rejection}, status_code=400)
 
     combined_desc = _combine_description(description, location)
@@ -602,9 +653,11 @@ async def process_file(
     config = load_config()
     force_strategy = strategy if strategy else None
 
-    # Reset Florence-2 circuit breaker for each new upload
+    # Reset the SAM circuit breaker for each new upload. Previously only the
+    # (disabled) Florence-2 flag was reset, so one SAM failure turned off
+    # pixel-precise masks for every later job until the container restarted.
     import unwatermark.core.detector as _det
-    _det._florence_disabled = False
+    _det._sam_disabled = False
     output_path = input_path.with_stem(input_path.stem + "_clean")
     original_filename = file.filename or "file"
     is_document = suffix in (".pdf", ".pptx")
@@ -807,7 +860,7 @@ def _extract_preview(content: bytes, suffix: str) -> Image.Image | None:
             return None
 
         elif suffix == ".pdf":
-            import fitz
+            import pymupdf as fitz
 
             doc = fitz.open(stream=content, filetype="pdf")
             if len(doc) == 0:

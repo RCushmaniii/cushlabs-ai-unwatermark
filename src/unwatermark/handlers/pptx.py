@@ -120,7 +120,11 @@ def process_pptx(
                         on_progress(f"Slide {s_num}/{s_total}: {msg}", scaled)
                 return _slide_progress
 
-            slide_progress = _make_slide_progress(slide_num, slide_count, slide_start_pct, slide_end_pct) if on_progress else None
+            slide_progress = (
+                _make_slide_progress(slide_num, slide_count, slide_start_pct, slide_end_pct)
+                if on_progress
+                else None
+            )
 
             # Multi-pass: detect and remove all watermarks on this slide
             result = clean_image(
@@ -145,7 +149,8 @@ def process_pptx(
 
             if on_progress:
                 on_progress(
-                    f"Slide {slide_num}/{slide_count}: removed {result.removed} watermark{'s' if result.removed != 1 else ''}",
+                    f"Slide {slide_num}/{slide_count}: removed {result.removed} "
+                    f"watermark{'s' if result.removed != 1 else ''}",
                     slide_end_pct,
                 )
 

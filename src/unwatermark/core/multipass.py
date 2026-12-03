@@ -129,8 +129,9 @@ def clean_image(
                     # AI vision or heuristic result
                     _emit(on_progress, f"Found: '{desc}'", pass_base_pct + 10)
         else:
-            # Subsequent passes: OCR + Florence-2/SAM (cheap, deterministic)
-            # Skips Claude/GPT-4o Vision to avoid expensive re-scans
+            # Subsequent passes. With EasyOCR: OCR, then the stack without
+            # Vision AI. Without EasyOCR (the production image): the full stack
+            # again, Vision AI included. Heuristic guesses are always rejected.
             _emit(on_progress, "Re-scanning for additional watermarks...", pass_base_pct)
             if _HAS_EASYOCR:
                 ocr_result = detect_watermark_ocr(current, known_text=known_text)
@@ -141,8 +142,8 @@ def clean_image(
                     )
                 else:
                     logger.info(f"Pass {pass_num}: OCR found nothing on re-scan")
-                    # On re-scan passes, only trust deterministic detectors
-                    # (OCR, Florence-2, SAM). Do NOT fall through to the
+                    # On re-scan passes, only trust real detections (template,
+                    # OCR). Do NOT fall through to the
                     # heuristic — it always "finds" something and causes
                     # unnecessary inpainting of clean areas.
                     if config.has_replicate_token:
@@ -150,20 +151,22 @@ def clean_image(
                             current, config, annotation, skip_vision_ai=True
                         )
                         # Reject heuristic guesses on re-scans
-                        if not analysis.watermark_found or "heuristic" in (analysis.description or "").lower():
+                        desc = (analysis.description or "").lower()
+                        if not analysis.watermark_found or "heuristic" in desc:
                             logger.info(f"Pass {pass_num}: no more watermarks found — done")
                             break
                         _emit(
                             on_progress, f"Found: '{analysis.description}'", pass_base_pct + 5
                         )
                     else:
-                        logger.info(f"Pass {pass_num}: no Florence-2/SAM available — done")
+                        logger.info(f"Pass {pass_num}: no Replicate token for a re-scan — done")
                         break
             else:
                 # Lightweight deploy without EasyOCR: re-scan with full stack
                 # but reject heuristic guesses to prevent blind inpainting.
                 analysis = detect_watermark(current, config, annotation)
-                if not analysis.watermark_found or "heuristic" in (analysis.description or "").lower():
+                desc = (analysis.description or "").lower()
+                if not analysis.watermark_found or "heuristic" in desc:
                     logger.info(f"Pass {pass_num}: no more watermarks found — done")
                     break
                 _emit(
@@ -186,7 +189,11 @@ def clean_image(
                         f"(coverage={baseline_coverage:.1%})"
                     )
                     analysis = baseline
-                    _emit(on_progress, f"Using baseline: '{analysis.description}'", pass_base_pct + 5)
+                    _emit(
+                        on_progress,
+                        f"Using baseline: '{analysis.description}'",
+                        pass_base_pct + 5,
+                    )
                 else:
                     logger.info(
                         f"Pass {pass_num}: no watermark found, baseline too large "
@@ -264,7 +271,9 @@ def clean_image(
         # Using a percentage-based region avoids Claude Vision's imprecise
         # bounding boxes that include nearby content text.
         from unwatermark.models.analysis import (
-            BackgroundType, RemovalStrategy, WatermarkRegion,
+            BackgroundType,
+            RemovalStrategy,
+            WatermarkRegion,
         )
         w, h = current.width, current.height
         nbm_region = WatermarkRegion(

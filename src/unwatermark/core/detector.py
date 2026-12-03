@@ -1,14 +1,16 @@
 """Watermark detection — layered approach for reliable results.
 
-v3 Detection pipeline:
+Detection pipeline (what actually runs):
 0. Template matching for known watermarks (NotebookLM) — deterministic, free,
    produces a pixel-perfect mask from the template's own glyph pixels.
-1. OCR detection (deterministic, fast, local — optional on lightweight deploys)
-2. Florence-2 via Replicate (~$0.001/call) — catches text + visual watermarks
-   → SAM refinement (~$0.003) — pixel-perfect mask for precise inpainting
-3. Grounded SAM standalone (~$0.003) — combined detection + masking fallback
-4. Claude/GPT-4o Vision (legacy fallback) — expensive, non-deterministic
-5. Heuristic fallback — when no AI is available
+1. OCR detection (EasyOCR) — local installs only; the production image omits it.
+2. Claude Vision (GPT-4o as a second opinion when Claude is unsure and an
+   OpenAI key is configured) → bbox clamp for known watermarks → SAM
+   refinement via Replicate for a pixel mask (rectangle if SAM fails).
+3. Heuristic fallback — when no AI is available or nothing was found.
+
+Florence-2 and standalone Grounded SAM detection are disabled (see the NOTE in
+detect_watermark); florence_detector.py is kept but not called.
 """
 
 from __future__ import annotations
@@ -19,13 +21,12 @@ from PIL import Image
 
 from unwatermark.config import AnalysisProvider, Config
 from unwatermark.core.analyzer import _heuristic_fallback, analyze_watermark
-from unwatermark.core.florence_detector import detect_watermark_florence
-from unwatermark.core.sam_detector import detect_watermark_sam, refine_with_sam
+from unwatermark.core.sam_detector import refine_with_sam
 from unwatermark.core.template_detector import detect_watermark_template
 from unwatermark.models.analysis import WatermarkAnalysis
 from unwatermark.models.annotation import UserAnnotation
 
-# EasyOCR is optional — not available on lightweight deployments (e.g. Render free tier)
+# EasyOCR is optional — the production image omits it (no PyTorch)
 try:
     from unwatermark.core.ocr_detector import detect_watermark_ocr
 
@@ -35,9 +36,9 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Circuit breakers: after a Replicate model fails once, skip it for the session.
-# Avoids wasting 10+ seconds per slide on repeated API errors.
-_florence_disabled = False
+# Circuit breaker: after SAM fails once, skip it for the rest of the current
+# upload (saves 10+ seconds per slide on repeated API errors). web.py resets it
+# at the start of every upload so one bad call cannot disable SAM for good.
 _sam_disabled = False
 
 
@@ -65,7 +66,6 @@ def detect_watermark(
     Returns:
         WatermarkAnalysis with detection results and recommended strategy.
     """
-    global _florence_disabled, _sam_disabled
 
     # Layer 0: Template matching for known watermarks (NotebookLM).
     # For the primary use case — removing Google NotebookLM's branding from

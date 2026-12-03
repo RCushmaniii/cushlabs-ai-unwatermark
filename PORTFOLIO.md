@@ -61,17 +61,18 @@ problem_solved: |
 
 solution: |
   A layered AI detection pipeline tries the cheapest method first and escalates only when needed:
-  EasyOCR catches text watermarks, Florence-2 and Grounded SAM handle visual detection with
-  pixel-perfect masks, and Claude Vision serves as a fallback for non-standard cases. LaMa neural
+  template matching catches known watermarks such as NotebookLM's for free, EasyOCR catches text
+  watermarks on local installs, and Claude Vision handles everything else, with SAM turning each
+  vision detection into a pixel-perfect mask. LaMa neural
   inpainting then reconstructs the content beneath the watermark instead of cloning or blurring,
   while up to three detect-remove passes catch any residual marks. Format-specific handlers
   process images, PDFs, and PPTX files through the same core pipeline.
 
 key_outcomes:
-  - "Layered detection pipeline: EasyOCR → Florence-2 → Grounded SAM → Claude Vision → heuristic"
+  - "Layered detection pipeline: template matching → EasyOCR → Claude Vision + SAM masking → heuristic"
   - "LaMa neural inpainting produces artifact-free results that preserve surrounding content"
   - "Multi-pass removal catches residual watermarks across up to 3 detect-remove cycles"
-  - "SAM pixel-perfect masking limits removal to actual watermark pixels — no collateral damage"
+  - "SAM pixel-perfect masking limits removal to actual watermark pixels, protecting nearby content"
   - "Processes 14-slide PPTX exports in under 60 seconds via Replicate API"
   - "Supports images, PDFs, and PPTX with format-specific handlers"
   - "Drag-and-drop web UI with real-time NDJSON streaming progress"
@@ -79,7 +80,7 @@ key_outcomes:
 metrics:
   - "Clean PPTX, PDF, and image exports in under a minute"
   - "Neural inpainting output visually indistinguishable from unwatermarked originals"
-  - "Orchestrates 4+ ML models with cost-aware fallback routing"
+  - "Orchestrates Claude Vision, SAM and LaMa with cost-aware fallback routing"
   - "Zero image-editing skill required — simple drag-and-drop web interface"
 
 tech_stack:
@@ -87,8 +88,7 @@ tech_stack:
   - "EasyOCR"
   - "Anthropic SDK (Claude Vision)"
   - "LaMa Inpainting (Replicate)"
-  - "Florence-2 (Replicate)"
-  - "Grounded SAM (Replicate)"
+  - "SAM (Replicate)"
   - "FastAPI + Uvicorn"
   - "Pillow + NumPy"
   - "PyMuPDF (fitz)"
@@ -121,7 +121,7 @@ health_status:
 
 Unwatermark is an AI-powered tool that detects and removes baked-in watermarks from images, PDF documents, and PowerPoint presentations. It was built to solve a specific, recurring problem: exported slide decks from tools like NotebookLM embed watermarks directly into slide images, making them impossible to remove through normal editing.
 
-Rather than relying on a single detection method, Unwatermark uses a layered pipeline — EasyOCR for text-based watermarks, Florence-2 and Grounded SAM for visual detection with pixel-perfect masks, and Claude Vision as a fallback for non-standard watermarks. Removal is handled by LaMa neural inpainting, which reconstructs the area beneath the watermark rather than cloning or blurring over it.
+Rather than relying on a single detection method, Unwatermark uses a layered pipeline — template matching for known watermarks such as NotebookLM's, EasyOCR for text-based watermarks, and Claude Vision for everything else, with SAM producing pixel-perfect masks from each vision detection. Removal is handled by LaMa neural inpainting, which reconstructs the area beneath the watermark rather than cloning or blurring over it.
 
 The tool runs as a production web application at [unwatermark.cushlabs.ai](https://unwatermark.cushlabs.ai) and is also available as a CLI for batch processing.
 
@@ -136,25 +136,25 @@ The tool runs as a production web application at [unwatermark.cushlabs.ai](https
 ## The Solution
 
 **Layered AI detection pipeline:**
-Detection starts with EasyOCR (free, deterministic, local) to catch text-based watermarks. If nothing is found, Florence-2 runs via Replicate for visual and text detection. Results are refined through Grounded SAM to produce pixel-perfect binary masks. Claude Vision serves as a fallback for non-standard watermarks that escape both OCR and visual models. A heuristic fallback covers the remaining edge cases.
+Detection starts with template matching, which recognizes known watermarks such as NotebookLM's for free and produces an exact mask. EasyOCR (free, deterministic, local) catches text-based watermarks on local installs. Everything else goes to Claude Vision, and its detections are refined through SAM to produce pixel-perfect binary masks. A heuristic fallback covers the remaining edge cases.
 
 **Neural inpainting with LaMa:**
 Instead of cloning or blurring, LaMa (Large Mask Inpainting) reconstructs the area beneath the watermark by predicting what the original content looked like. Combined with SAM's pixel-precise masks, this limits removal to actual watermark pixels — surrounding content stays untouched.
 
 **Multi-pass removal:**
-Each image goes through up to 3 detect-remove cycles. Pass 1 uses the full detection stack. Subsequent passes use only cheap, deterministic methods (OCR + Florence-2) to catch any residual watermarks that the first pass exposed.
+Each image goes through up to 3 detect-remove cycles to catch residual watermarks that the first pass exposed. Re-scans ignore the position-based heuristic, so a later pass only removes something a detector actually found.
 
 **Format-specific handlers:**
 Images are processed directly. PPTX files have their image blobs replaced in-place inside the PowerPoint package. PDFs are rendered to high-resolution images, cleaned, and reassembled. Each handler shares the same multi-pass core pipeline.
 
 ## Technical Highlights
 
-- **Layered detection architecture** — OCR → Florence-2 → Grounded SAM → Claude Vision → heuristic, with each tier adding cost only when cheaper methods fail
+- **Layered detection architecture** — template matching → OCR → Claude Vision → heuristic, with each tier adding cost only when cheaper methods fail
 - **SAM pixel-perfect masking** — binary masks isolate exactly the watermark pixels, preventing collateral damage to adjacent content
 - **LaMa neural inpainting** — state-of-the-art inpainting model that reconstructs texture and content rather than cloning or blurring
 - **Multi-pass pipeline** — up to 3 detect-remove cycles to catch watermarks that are only visible after the first pass
 - **PPTX baseline reuse** — first successful detection on any slide is cached and applied to subsequent slides with the same watermark position
-- **Provider-agnostic ML inference** — LaMa, Florence-2, and SAM all run via Replicate API in production, but can swap to local or Modal backends via config
+- **Provider-agnostic ML inference** — LaMa and SAM run via Replicate API in production; LaMa can swap to local or Modal backends via config
 - **NDJSON streaming progress** — real-time progress updates to the web UI as each detection/removal pass completes
 - **Stateless Docker deployment** — runs on a Hetzner VPS behind Caddy with HTTPS, no database required
 
@@ -168,7 +168,7 @@ Images are processed directly. PPTX files have their image blobs replaced in-pla
 
 **Technical Demonstration:**
 
-- Production AI pipeline orchestrating 4+ ML models (EasyOCR, Florence-2, Grounded SAM, LaMa) with cost-aware fallback routing
+- Production AI pipeline orchestrating Claude Vision, SAM and LaMa, plus EasyOCR on local installs, with cost-aware fallback routing
 - Practical exploration of AI precision limits — pixel-perfect removal is achievable for corner watermarks but breaks down for large overlays
 - Clean architecture with pluggable detection tiers, technique strategies, and format-specific handlers
 - Full deployment pipeline: Docker → Hetzner VPS → Caddy reverse proxy → HTTPS

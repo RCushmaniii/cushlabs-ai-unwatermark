@@ -55,7 +55,6 @@ class TestClamped:
 
     def test_clamped_with_x_beyond_width_is_pil_safe(self):
         """The actual Sentry case: r.x > image.width would invert the SAM crop."""
-        img = Image.new("RGB", (800, 600), color=(255, 255, 255))
         r = WatermarkRegion(x=1500, y=10, width=50, height=20).clamped(800, 600)
         # Region collapses; consumer should skip — but the box is at least valid
         assert r.x <= r.x2 and r.y <= r.y2
