@@ -11,10 +11,10 @@ Entries are newest-first. Each entry documents one Claude Code working session.
 
 ### Every re-scan pass in production makes another paid Claude Vision call
 
-**Medium** · opened 2026-12-03 · blocks: nothing; costs money per job
+**Medium** · opened 2026-12-02 · blocks: nothing; costs money per job
 
 Without EasyOCR (the production image), multipass passes 2–3 re-run the full detection stack,
-Claude Vision included (`core/multipass.py`, the `else` branch of the re-scan). A 2026-12-03 test
+Claude Vision included (`core/multipass.py`, the `else` branch of the re-scan). A 2026-12-02 test
 job on a one-watermark image reported 3 removals, so the extra passes happen. Old docs claimed
 re-scans skipped Vision; that was only true with EasyOCR installed.
 
@@ -23,7 +23,7 @@ on pass 2+ and accept missed leftovers.
 
 ### Disabled Florence-2 detector is still in the tree
 
-**Low** · opened 2026-12-03 · blocks: nothing
+**Low** · opened 2026-12-02 · blocks: nothing
 
 `core/florence_detector.py` (434 lines) and `detect_watermark_sam` in `core/sam_detector.py` are
 not called anywhere since detection was narrowed to Claude Vision + SAM refinement.
@@ -32,7 +32,7 @@ not called anywhere since detection was narrowed to Claude Vision + SAM refineme
 
 ### The unwatermark container has no memory limit on the shared box
 
-**Low** · opened 2026-12-03 · blocks: nothing today; one runaway job could starve other services
+**Low** · opened 2026-12-02 · blocks: nothing today; one runaway job could starve other services
 
 `docker inspect` shows `HostConfig.Memory=0` on a 3.7 GB host shared with other services. The
 one-job semaphore and the 50 MP decode cap bound normal use. The fix lives in the prod-server repo.
@@ -41,14 +41,14 @@ one-job semaphore and the 50 MP decode cap bound normal use. The fix lives in th
 
 ### Resolved
 
-- 2026-12-03 — #33 download path + upload validation, #30 pptx linked picture: PR #34, verified live.
-- 2026-12-03 — in-app rate limit shared one bucket for all users: PR #35, real client IP seen in prod logs.
+- 2026-12-02 — #33 download path + upload validation, #30 pptx linked picture: PR #34, verified live.
+- 2026-12-02 — in-app rate limit shared one bucket for all users: PR #35, real client IP seen in prod logs.
 
 ---
 
 <!-- New entries go above this line -->
 
-## Session: 2026-12-03 (scanner-campaign hardening, per-user rate limits, debt cleanup)
+## Session: 2026-12-02 (scanner-campaign hardening, per-user rate limits, debt cleanup)
 
 **Outcome:** PRs #34 and #35 merged and deployed. Issues #33 and #30 closed with fix comments.
 
