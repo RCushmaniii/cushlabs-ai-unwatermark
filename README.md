@@ -24,22 +24,19 @@ Rather than simple cloning or blurring, Unwatermark uses a **layered AI detectio
 ## Detection Pipeline
 
 ```
-Image → EasyOCR (text watermarks — free, deterministic, local)
-         ↓ found? → refine with SAM → inpaint
-         ↓ nothing?
-      Florence-2 via Replicate (text + visual detection)
-         ↓ found? → refine with SAM → inpaint
-         ↓ nothing?
-      Grounded SAM (detection + pixel mask in one call)
+Image → Template match (known watermarks such as NotebookLM — free, deterministic)
+         ↓ matched? → pixel mask from the template → inpaint
+         ↓ no match?
+      EasyOCR (text watermarks — local installs)
          ↓ found? → inpaint
          ↓ nothing?
-      Claude Vision (legacy fallback for non-standard watermarks)
+      Claude Vision (GPT-4o as an optional second opinion)
          ↓ found? → refine with SAM → inpaint
          ↓ nothing?
       Heuristic fallback (position-based guess)
 ```
 
-Each detection result is refined through **SAM pixel-perfect masking** to produce a binary mask (white = watermark, black = keep). This feeds directly into LaMa inpainting so only actual watermark pixels are removed — no collateral damage.
+Vision detections are refined through **SAM pixel-perfect masking** to produce a binary mask (white = watermark, black = keep). This feeds directly into LaMa inpainting so removal is limited to the watermark's own pixels, which keeps damage to nearby content low.
 
 Images go through **up to 3 detect-remove cycles** to catch residual watermarks exposed after the first pass.
 
@@ -63,9 +60,10 @@ Images go through **up to 3 detect-remove cycles** to catch residual watermarks 
 | Component | Technology |
 |-----------|-----------|
 | Language | Python 3.10+ |
-| Text Detection | EasyOCR |
-| Visual Detection | Florence-2, Grounded SAM (Replicate) |
-| AI Fallback | Claude Vision (Anthropic SDK) |
+| Known Watermarks | Template matching |
+| Text Detection | EasyOCR (local installs) |
+| Visual Detection | Claude Vision (Anthropic SDK) |
+| Masking | SAM (Replicate) |
 | Inpainting | LaMa (Replicate) |
 | Web Framework | FastAPI + Uvicorn |
 | Image Processing | Pillow, NumPy |

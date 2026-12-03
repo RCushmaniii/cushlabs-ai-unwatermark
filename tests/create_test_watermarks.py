@@ -16,7 +16,6 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
 
-
 INPUT = Path.home() / "Downloads" / "test_wm_removal.pptx"
 OUTPUT = Path.home() / "Downloads" / "test_varied_watermarks.pptx"
 

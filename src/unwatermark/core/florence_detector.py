@@ -12,8 +12,8 @@ when EasyOCR finds no text watermarks. ~$0.001/call (~1000x cheaper than Claude)
 
 from __future__ import annotations
 
-import io
 import base64
+import io
 import json
 import logging
 import re
@@ -73,12 +73,16 @@ def detect_watermark_florence(
     # Strategy 1: Caption to Phrase Grounding
     # First get a caption, then ground "watermark" in it
     api_errors = []
-    result = _try_grounding(client, img_uri, img_w, img_h, max_bbox_percent, detection_prompt, api_errors)
+    result = _try_grounding(
+        client, img_uri, img_w, img_h, max_bbox_percent, detection_prompt, api_errors
+    )
     if result is not None:
         return result
 
     # Strategy 2: OCR with Region — find text and check against watermark patterns
-    result = _try_ocr_with_region(client, img_uri, img_w, img_h, max_bbox_percent, detection_prompt, api_errors)
+    result = _try_ocr_with_region(
+        client, img_uri, img_w, img_h, max_bbox_percent, detection_prompt, api_errors
+    )
     if result is not None:
         return result
 

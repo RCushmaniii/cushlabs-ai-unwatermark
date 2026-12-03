@@ -262,7 +262,6 @@ def _parse_analysis_json(raw: str, image: Image.Image) -> WatermarkAnalysis:
     # in a corner) to full-image dimensions just because Claude used the word
     # "diagonal", which then gets blocked by the 8% safety guard. Trust the
     # bounding box from Vision AI instead.
-    desc_lower = data.get("description", "").lower()
 
     # Padding gives LaMa context around the watermark for cleaner fills.
     # 1.5% is a modest increase from the original 1% — enough to catch

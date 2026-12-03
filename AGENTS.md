@@ -27,8 +27,11 @@ src/unwatermark/
 ├── config.py               # API keys, provider/backend selection from .env
 ├── core/
 │   ├── analyzer.py         # Vision LLM integration (Claude/OpenAI)
-│   ├── ocr_detector.py     # EasyOCR-based detection (primary detector)
-│   ├── detector.py         # Layered routing: OCR → AI → heuristic
+│   ├── template_detector.py # Template match for known watermarks (NotebookLM) — layer 0
+│   ├── ocr_detector.py     # EasyOCR-based detection (local installs only)
+│   ├── detector.py         # Layered routing: template → OCR → Vision AI + SAM → heuristic
+│   ├── sam_detector.py     # SAM mask refinement via Replicate
+│   ├── florence_detector.py # DISABLED — Florence-2 detection, kept but not called
 │   ├── multipass.py        # Multi-pass detect-remove loop (up to 3 passes)
 │   ├── remover.py          # Strategy router → technique dispatch
 │   ├── strategies.py       # Strategy selection (always prefers LaMa)
@@ -50,34 +53,45 @@ src/unwatermark/
     └── app.py              # Inline HTML/JS for the web UI
 ```
 
-## Detection Architecture (v2 — current)
+## Detection Architecture (what actually runs — verified against `core/detector.py` 2026-12-02)
 
 ```
-Image → OCR (EasyOCR, deterministic, local — optional on deploy)
-           ↓ found text watermark? → refine with SAM → use it
+Image → Template match (known watermarks, currently NotebookLM — free, deterministic)
+           ↓ matched? → pixel mask from the template's own glyphs → use it
+           ↓ no match?
+        OCR (EasyOCR) — LOCAL INSTALLS ONLY; the production image omits it
+           ↓ found text watermark? → use it
            ↓ nothing found?
-        Florence-2 via Replicate (~$0.001/call, text + visual)
-           ↓ found watermark? → refine with SAM for pixel mask → use it
-           ↓ nothing found?
-        Grounded SAM standalone (~$0.003/call, detection + mask in one)
-           ↓ found watermark? → use it (already has pixel mask)
-           ↓ nothing found?
-        Claude/GPT-4o Vision (legacy fallback, ~$0.02/call)
-           ↓ found watermark? → refine with SAM → use it
+        Claude Vision (claude-sonnet-4-6 by default)
+           ↓ unsure (<0.85) and OPENAI_API_KEY set? → GPT-4o second opinion
+           ↓ found? → clamp bbox for known watermarks → SAM refinement → use it
            ↓ nothing found?
         Heuristic fallback (bottom-right guess)
 ```
 
+**Production** has no EasyOCR and no `OPENAI_API_KEY` (checked 2026-12-02), so
+it runs template match → Claude Vision → SAM → heuristic.
+
+Florence-2 and standalone Grounded SAM detection are **disabled** (NOTE in
+`detect_watermark`). `florence_detector.py` and `detect_watermark_sam` remain in
+the tree but nothing calls them.
+
 ### SAM pixel-perfect masking
 
-Every detection result is refined with Grounded SAM to produce a pixel-perfect
-binary mask (white=watermark, black=keep). This mask feeds directly into LaMa
-inpainting, so only actual watermark pixels are removed — no collateral damage
-to adjacent content text. Falls back to rectangular mask if SAM fails.
+Vision AI detections are refined with SAM (Replicate) into a binary mask
+(white=watermark, black=keep) that feeds LaMa, so removal is limited to the
+watermark's own pixels. Falls back to a rectangular mask if SAM fails. After one
+SAM failure the `_sam_disabled` breaker skips SAM for the rest of that upload;
+`web.py` resets it at the start of every upload.
 
 ### Multi-pass removal
 
-Each image gets up to 3 detect-remove cycles. Pass 1 uses full stack (OCR → Florence-2 → SAM → AI → heuristic). Pass 2+ uses OCR + Florence-2/SAM (cheap, deterministic) but skips Claude/GPT-4o Vision. Stops when no more watermarks are found.
+Each image gets up to 3 detect-remove cycles; stops when nothing more is found.
+A template-match removal ends after pass 1. Re-scans always reject heuristic
+guesses. With EasyOCR, pass 2+ runs OCR and then the stack without Vision AI.
+**Without EasyOCR (production), pass 2+ re-runs the full stack, Claude Vision
+included** — each extra pass is another paid Vision call. A targeted NotebookLM
+check runs at the end if the main loop removed something else.
 
 ### PPTX baseline reuse
 
@@ -102,8 +116,8 @@ bash scripts/restart_dev.sh
 unwatermark image.png
 unwatermark presentation.pptx --annotate "NotebookLM watermark bottom-right"
 
-# Lint
-ruff check src/
+# Lint (CI blocks on this)
+ruff check .
 
 # Tests
 pytest
@@ -111,7 +125,9 @@ pytest
 
 ## Key Patterns & Conventions
 
-- Layered detection: OCR (deterministic) → AI (fallback) → heuristic
+- Layered detection: template match → OCR (local only) → Vision AI + SAM → heuristic
+- Every upload passes `core/upload_validation.py` before any decoder touches it; a
+  rejection raises `UserInputError` → 400, logged at WARNING, never sent to Sentry
 - Multi-pass cleaning via `clean_image()` in `core/multipass.py`
 - Technique plugin pattern: all techniques implement `RemovalTechnique.remove(image, region, analysis)`
 - Handlers share signature: `process_X(input_path, output_path, config, annotation, force_strategy, on_progress)`
@@ -128,11 +144,11 @@ See `.env.example`. Required: `ANTHROPIC_API_KEY`. Optional: `OPENAI_API_KEY`, `
 
 ## Known Issues & Limitations
 
-- OCR can't detect rotated/diagonal watermarks or pure image/logo watermarks (Florence-2/SAM handle these)
+- OCR can't detect rotated/diagonal watermarks or pure image/logo watermarks (Claude Vision handles these)
 - SAM pixel masks dramatically reduce content damage, but overlapping watermarks still have some artifacts
 - PDF round-trip rasterizes vector content
 - LaMa + EasyOCR + PyTorch use significant memory (~2-3GB) on local installs
-- Lightweight deploy (Render) uses Replicate for all ML — fits in 512MB
+- The production image (`.[deploy]` extras) has no PyTorch; all ML runs on Replicate
 - First OCR call takes ~2s for model initialization (local only)
 - Replicate models have cold-start latency (10-30s on first call of session)
 
@@ -195,12 +211,22 @@ Add to HTML pages:
 
 ### Rate limiting
 
-Per-IP rate limiting is enforced at the **Caddy edge**, not by the slowapi decorators in `web.py`. The slowapi decorators stay in place as defense-in-depth (they bucket all traffic under the Docker bridge IP, so they almost never fire correctly — Caddy is the actual abuse defense).
+Two layers, both keyed on the real client IP:
 
-Current edge limits on `unwatermark.cushlabs.ai`:
+| Endpoint | Caddy edge (primary) | App, slowapi (second layer) |
+| --- | --- | --- |
+| `POST /process` | 10/minute | 10/minute **and 60/hour** |
+| `POST /analyze` | 20/minute | 20/minute **and 120/hour** |
 
-- `POST /process` — 10/minute per real client IP
-- `POST /analyze` — 20/minute per real client IP
+Caddy runs on the host and proxies to `localhost:8000`, so the app always sees
+the Docker gateway (`172.18.0.1`) as the peer. `_client_ip()` in `web.py` reads
+the right-most `X-Forwarded-For` entry, and only when the peer is a
+loopback/private address. Caddy has no `trusted_proxies`, so it overwrites any
+client-sent `X-Forwarded-For` with the real address. Before 2026-12-02 the app
+keyed on the peer, which made its limits one bucket shared by every user. The
+per-hour caps exist only in the app; Caddy has per-minute caps only. App
+counters are in-memory (one container, one worker) and reset on deploy.
+App limits live in `PROCESS_RATE_LIMIT` / `ANALYZE_RATE_LIMIT` in `web.py`.
 
 Architecture, install, Caddyfile syntax, and ops are documented in the prod-server repo: see [`docs/caddy-rate-limiting.md`](https://github.com/RCushmaniii/cushlabs-prod-server/blob/main/docs/caddy-rate-limiting.md). To change the limits, edit the `Caddyfile` in `cushlabs-prod-server`, PR it, then run `bash scripts/sync-caddy.sh` on the VPS.
 
